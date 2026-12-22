@@ -860,6 +860,103 @@ describe('FieldNode', () => {
         expect(Object.isFrozen(second)).toBeTrue();
       });
 
+      it('keeps field state when writing through a frozen row', () => {
+        const value = signal<{name: string}[]>([Object.freeze({name: 'A'})]);
+        const f = form(value, {injector: TestBed.inject(Injector)});
+        const before = f[0];
+
+        f[0].name().markAsTouched();
+        f[0].name().value.set('B');
+
+        expect(f[0]).toBe(before);
+        expect(f[0].name().touched()).toBeTrue();
+        expect(value()[0].name).toBe('B');
+      });
+
+      it('gives repeated array references distinct fields', () => {
+        const value = signal([{name: 'A'}]);
+        const f = form(value, {injector: TestBed.inject(Injector)});
+        const first = f[0];
+
+        f[0].name().value();
+        value.update((old) => [...old, old[0]]);
+
+        expect(f[0]).toBe(first);
+        expect(f[1]).not.toBe(first);
+
+        f[1].name().value.set('Second');
+
+        expect(value()[0].name).toBe('A');
+        expect(value()[1].name).toBe('Second');
+      });
+
+      it('keeps field state when writing through a repeated row', () => {
+        const shared = {name: 'A'};
+        const value = signal([shared, shared]);
+        const f = form(value, {injector: TestBed.inject(Injector)});
+        const second = f[1];
+
+        f[1].name().markAsTouched();
+        f[1].name().value.set('B');
+
+        expect(f[1]).toBe(second);
+        expect(f[1].name().touched()).toBeTrue();
+        expect(value()[0]).toBe(shared);
+        expect(value()[1].name).toBe('B');
+      });
+
+      it('creates a new field when one repeated row is replaced with a new object', () => {
+        const shared = {name: 'A'};
+        const value = signal([shared, shared]);
+        const f = form(value, {injector: TestBed.inject(Injector)});
+        const first = f[0];
+        const second = f[1];
+
+        f[0].name().value();
+        f[1].name().value();
+        value.set([{name: 'X'}, shared]);
+
+        expect(f[0]).not.toBe(first);
+        expect(f[1]).toBe(second);
+      });
+
+      it('keeps the remaining row field after deleting a frozen row', () => {
+        const first = Object.freeze({name: 'A'});
+        const second = Object.freeze({name: 'B'});
+        const value = signal([first, second]);
+        const f = form(value, {injector: TestBed.inject(Injector)});
+        const secondField = f[1];
+
+        f[1].name().markAsTouched();
+        value.update((old) => [old[1]]);
+
+        expect(f[0].name().value()).toBe('B');
+        expect(f[0]).toBe(secondField);
+        expect(f[0].name().touched()).toBeTrue();
+      });
+
+      it('creates a new field when a row is replaced with a new object', () => {
+        const value = signal([{name: 'A'}]);
+        const f = form(value, {injector: TestBed.inject(Injector)});
+        const before = f[0];
+
+        f[0].name().value();
+        value.set([{name: 'B'}]);
+
+        expect(f[0]).not.toBe(before);
+      });
+
+      it('creates a new field when a frozen row is replaced with a new object', () => {
+        const value = signal<{name: string}[]>([Object.freeze({name: 'A'})]);
+        const f = form(value, {injector: TestBed.inject(Injector)});
+        const before = f[0];
+
+        f[0].name().value();
+        value.set([{name: 'B'}]);
+
+        expect(f[0]).not.toBe(before);
+      });
+
       it('uses index as identity for primitive values', () => {
         const value = signal([1, 'two']);
         const f = form(value, {injector: TestBed.inject(Injector)});

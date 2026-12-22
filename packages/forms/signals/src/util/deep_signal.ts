@@ -8,6 +8,7 @@
 
 import {computed, Signal, untracked, WritableSignal} from '@angular/core';
 import {SIGNAL} from '@angular/core/primitives/signals';
+import {ARRAY_ITEM_IDENTITY_SOURCE} from '../field/array_item_identity';
 import {isArray} from './type_guards';
 
 /**
@@ -54,6 +55,11 @@ function valueForWrite(sourceValue: unknown, newPropValue: unknown, prop: Proper
     newValue[prop as number] = newPropValue;
     return newValue;
   } else {
-    return {...(sourceValue as object), [prop]: newPropValue};
+    const next = {...(sourceValue as object), [prop]: newPropValue};
+    Object.defineProperty(next, ARRAY_ITEM_IDENTITY_SOURCE, {
+      value: sourceValue,
+      enumerable: false,
+    });
+    return next;
   }
 }

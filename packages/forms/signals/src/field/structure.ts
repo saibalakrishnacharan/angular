@@ -21,6 +21,7 @@ import {RuntimeErrorCode} from '../errors';
 
 import {LogicNode} from '../schema/logic_node';
 import type {FieldPathNode} from '../schema/path_node';
+import {ARRAY_ITEM_IDENTITY_SOURCE} from './array_item_identity';
 import {deepSignal} from '../util/deep_signal';
 import {isArray, isObject} from '../util/type_guards';
 import type {FieldAdapter} from './field_adapter';
@@ -297,7 +298,8 @@ export abstract class FieldNodeStructure {
       computation: (
         value: unknown,
         previous: {source: unknown; value: ChildrenData | undefined} | undefined,
-      ): ChildrenData | undefined => this.computeChildrenMap(value, previous?.value, false),
+      ): ChildrenData | undefined =>
+        this.computeChildrenMap(value, previous?.value, false, previous?.source),
     });
   }
 
@@ -305,6 +307,7 @@ export abstract class FieldNodeStructure {
     value: unknown,
     prevData: ChildrenData | undefined,
     forceMaterialize: boolean,
+    prevSource?: unknown,
   ): ChildrenData | undefined {
     if (!isObject(value)) {
       // Non-object values have no children. This short-circuit path makes `childrenMap` fast
@@ -335,6 +338,12 @@ export abstract class FieldNodeStructure {
     let materializedChildren: MutableChildrenData | undefined;
 
     const parentIsArray = isArray(value);
+    const arrayValue = parentIsArray ? value : null;
+    const prevArray = parentIsArray && isArray(prevSource) ? prevSource : null;
+
+    if (arrayValue && prevArray) {
+      this.migrateReplacedArrayItemIdentities(prevArray, arrayValue);
+    }
 
     // Remove fields that have disappeared since the last time this map was computed.
     if (prevData !== undefined) {
@@ -348,9 +357,9 @@ export abstract class FieldNodeStructure {
     }
 
     const claimedArrayIdentities = parentIsArray ? new Map<TrackingKey, object>() : null;
-    const reservedArrayIdentities = parentIsArray
-      ? this.reserveTrackedArrayIdentities(value)
-      : null;
+    const arrayAnalysis = arrayValue ? this.analyzeArrayItems(arrayValue) : null;
+    const reservedArrayIdentities = arrayAnalysis?.reserved ?? null;
+    const duplicateArrayItems = arrayAnalysis?.duplicates ?? null;
 
     // Now, go through the values and add any new ones.
     for (const key of Object.keys(value)) {
@@ -373,12 +382,14 @@ export abstract class FieldNodeStructure {
         claimedArrayIdentities &&
         reservedArrayIdentities &&
         isObject(childValue) &&
-        !isArray(childValue)
+        !isArray(childValue) &&
+        !duplicateArrayItems?.has(childValue)
       ) {
         // For object values in arrays, assign a synthetic identity. This will be used to
         // preserve the field instance even as this object moves around in the parent array.
         // Spreading an item copies the symbol, so a duplicate key is given to a new object
         // rather than stealing identity from an item that was already tracked.
+        // The same object at two indexes is tracked by index so the rows stay independent.
         trackingKey = this.claimArrayItemIdentity(
           childValue,
           claimedArrayIdentities,
@@ -387,11 +398,29 @@ export abstract class FieldNodeStructure {
       }
 
       let childNode: FieldNode | undefined;
+      const previousChild = prevData.byPropertyKey.get(key);
+      const prevItemAtKey = prevArray?.[Number(key)];
+      const reuseIndexTrackedNode =
+        parentIsArray &&
+        trackingKey !== undefined &&
+        previousChild !== undefined &&
+        previousChild.node.structure instanceof ChildFieldNodeStructure &&
+        previousChild.node.structure.identityInParent === undefined &&
+        prevArray !== null &&
+        (prevItemAtKey === childValue || this.wasWrittenFrom(childValue, prevItemAtKey));
+
+      if (parentIsArray && isObject(childValue) && !isArray(childValue)) {
+        this.trackedArrayItems.add(childValue);
+      }
 
       if (trackingKey) {
         // If tracking is in use, then the `FieldNode` instance is always managed via its
         // tracking key. Create the instance if needed, or look it up otherwise.
-        if (!prevData.byTrackingKey?.has(trackingKey)) {
+        if (reuseIndexTrackedNode) {
+          materializedChildren ??= {...(prevData as MutableChildrenData)};
+          materializedChildren.byTrackingKey ??= new Map();
+          materializedChildren.byTrackingKey.set(trackingKey, previousChild!.node);
+        } else if (!prevData.byTrackingKey?.has(trackingKey)) {
           materializedChildren ??= {...(prevData as MutableChildrenData)};
           materializedChildren.byTrackingKey ??= new Map();
 
@@ -412,7 +441,7 @@ export abstract class FieldNodeStructure {
       // 1. No record exists for this field (yet).
       // 2. A record does exist, but the field identity at this key has changed (only possible
       //    when fields are tracked).
-      const child = prevData.byPropertyKey.get(key);
+      const child = previousChild;
       if (child === undefined) {
         // No record exists yet - create one.
         materializedChildren ??= {...(prevData as MutableChildrenData)};
@@ -425,15 +454,11 @@ export abstract class FieldNodeStructure {
           // Otherwise we create the child field here.
           node: childNode ?? this.createChildNode(key, trackingKey, parentIsArray),
         });
-      } else if (childNode && childNode !== child.node) {
+      } else if (childNode && childNode !== child.node && !reuseIndexTrackedNode) {
         // A record exists, but records the wrong `FieldNode`. Update it.
         materializedChildren ??= {...(prevData as MutableChildrenData)};
         child.node = childNode;
       }
-    }
-
-    if (parentIsArray) {
-      this.rememberArrayItems(value);
     }
 
     return materializedChildren ?? prevData;
@@ -465,25 +490,93 @@ export abstract class FieldNodeStructure {
     }
   }
 
-  private reserveTrackedArrayIdentities(value: ReadonlyArray<unknown>): Map<TrackingKey, object> {
+  /**
+   * One linear scan that reserves identities for previously tracked items and finds
+   * object references that appear more than once. Duplicate lookup is then O(1).
+   */
+  private analyzeArrayItems(value: ReadonlyArray<unknown>): {
+    reserved: Map<TrackingKey, object>;
+    duplicates: Set<object> | null;
+  } {
     const reserved = new Map<TrackingKey, object>();
-    for (const child of value) {
-      if (isObject(child) && !isArray(child) && this.trackedArrayItems.has(child)) {
+    const seen = value.length > 1 ? new Set<object>() : null;
+    let duplicates: Set<object> | null = null;
+
+    for (let i = 0; i < value.length; i++) {
+      const child = value[i];
+      if (!isObject(child) || isArray(child)) {
+        continue;
+      }
+
+      if (seen) {
+        if (seen.has(child)) {
+          (duplicates ??= new Set<object>()).add(child);
+        } else {
+          seen.add(child);
+        }
+      }
+
+      if (this.trackedArrayItems.has(child)) {
         const key = this.readIdentity(child);
         if (key !== undefined && !reserved.has(key)) {
           reserved.set(key, child);
         }
       }
     }
-    return reserved;
+
+    return {reserved, duplicates};
   }
 
-  private rememberArrayItems(value: ReadonlyArray<unknown>): void {
-    for (const child of value) {
-      if (isObject(child) && !isArray(child)) {
-        this.trackedArrayItems.add(child);
+  private wasWrittenFrom(nextItem: unknown, previousItem: unknown): boolean {
+    return (
+      isObject(nextItem) &&
+      isObject(previousItem) &&
+      (nextItem as Record<symbol, unknown>)[ARRAY_ITEM_IDENTITY_SOURCE] === previousItem
+    );
+  }
+
+  /**
+   * Copies identity onto an item that replaced the previous object at the same index.
+   * Frozen rows are copied by `valueForWrite`, and that copy does not inherit the WeakMap entry.
+   */
+  private migrateReplacedArrayItemIdentities(
+    previous: ReadonlyArray<unknown>,
+    next: ReadonlyArray<unknown>,
+  ): void {
+    const limit = Math.min(previous.length, next.length);
+    for (let i = 0; i < limit; i++) {
+      const previousItem = previous[i];
+      const nextItem = next[i];
+      if (!this.shouldMigrateReplacedArrayItemIdentity(previousItem, nextItem)) {
+        continue;
+      }
+
+      const key = this.readIdentity(previousItem as object);
+      if (key !== undefined) {
+        this.writeIdentity(nextItem as object, key);
       }
     }
+  }
+
+  /**
+   * Copies identity only when `valueForWrite` replaced a non-extensible row at the same index.
+   */
+  private shouldMigrateReplacedArrayItemIdentity(
+    previousItem: unknown,
+    nextItem: unknown,
+  ): nextItem is object {
+    if (
+      !isObject(previousItem) ||
+      isArray(previousItem) ||
+      !isObject(nextItem) ||
+      isArray(nextItem) ||
+      previousItem === nextItem ||
+      this.readIdentity(nextItem) !== undefined
+    ) {
+      return false;
+    }
+
+    return this.wasWrittenFrom(nextItem, previousItem) && !Object.isExtensible(previousItem);
   }
 
   private claimArrayItemIdentity(
@@ -564,6 +657,9 @@ export class ChildFieldNodeStructure extends FieldNodeStructure {
 
   override readonly isOrphaned: Signal<boolean>;
 
+  /** Tracking key assigned at creation. `undefined` means the field is tracked by index. */
+  readonly identityInParent: TrackingKey | undefined;
+
   override get fieldManager(): FormFieldManager {
     return this.root.structure.fieldManager;
   }
@@ -591,6 +687,7 @@ export class ChildFieldNodeStructure extends FieldNodeStructure {
     super(logic, node, createChildNode);
 
     this.root = this.parent.structure.root;
+    this.identityInParent = identityInParent;
 
     const signals = this.createKeyOrOrphanSignals('child', identityInParent, initialKeyInParent);
 
