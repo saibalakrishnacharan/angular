@@ -226,7 +226,7 @@ export abstract class FieldNodeStructure {
    */
   protected createKeyOrOrphanSignals(
     kind: 'child' | 'root',
-    identityInParent: TrackingKey | undefined,
+    identityInParent: () => TrackingKey | undefined,
     initialKeyInParent: string | undefined,
   ): {keyInParent: Signal<string>; isOrphaned: Signal<boolean>} {
     if (kind === 'root') {
@@ -252,7 +252,7 @@ export abstract class FieldNodeStructure {
         return lastKnownKey;
       }
 
-      if (identityInParent === undefined) {
+      if (identityInParent() === undefined) {
         // Object property: if not at last known key, it's orphaned
         return ORPHAN_TOKEN;
       } else {
@@ -271,7 +271,7 @@ export abstract class FieldNodeStructure {
     const keyInParent = computed(() => {
       const key = keyOrOrphan();
       if (key === ORPHAN_TOKEN) {
-        if (identityInParent === undefined) {
+        if (identityInParent() === undefined) {
           throw new RuntimeError(
             RuntimeErrorCode.ORPHAN_FIELD_PROPERTY,
             ngDevMode &&
@@ -340,9 +340,13 @@ export abstract class FieldNodeStructure {
     const parentIsArray = isArray(value);
     const arrayValue = parentIsArray ? value : null;
     const prevArray = parentIsArray && isArray(prevSource) ? prevSource : null;
+    const claimedArrayIdentities = parentIsArray ? new Map<TrackingKey, object>() : null;
+    const arrayAnalysis = arrayValue ? this.analyzeArrayItems(arrayValue) : null;
+    const reservedArrayIdentities = arrayAnalysis?.reserved ?? null;
+    const duplicateArrayItems = arrayAnalysis?.duplicates ?? null;
 
-    if (arrayValue && prevArray) {
-      this.migrateReplacedArrayItemIdentities(prevArray, arrayValue);
+    if (arrayValue && prevArray && arrayAnalysis) {
+      this.migrateReplacedArrayItemIdentities(prevArray, arrayValue, arrayAnalysis.items);
     }
 
     // Remove fields that have disappeared since the last time this map was computed.
@@ -355,11 +359,6 @@ export abstract class FieldNodeStructure {
         materializedChildren = maybeRemoveStaleObjectFields(prevData, value);
       }
     }
-
-    const claimedArrayIdentities = parentIsArray ? new Map<TrackingKey, object>() : null;
-    const arrayAnalysis = arrayValue ? this.analyzeArrayItems(arrayValue) : null;
-    const reservedArrayIdentities = arrayAnalysis?.reserved ?? null;
-    const duplicateArrayItems = arrayAnalysis?.duplicates ?? null;
 
     // Now, go through the values and add any new ones.
     for (const key of Object.keys(value)) {
@@ -420,6 +419,10 @@ export abstract class FieldNodeStructure {
           materializedChildren ??= {...(prevData as MutableChildrenData)};
           materializedChildren.byTrackingKey ??= new Map();
           materializedChildren.byTrackingKey.set(trackingKey, previousChild!.node);
+          const previousStructure = previousChild!.node.structure;
+          if (previousStructure instanceof ChildFieldNodeStructure) {
+            previousStructure.identityInParent = trackingKey;
+          }
         } else if (!prevData.byTrackingKey?.has(trackingKey)) {
           materializedChildren ??= {...(prevData as MutableChildrenData)};
           materializedChildren.byTrackingKey ??= new Map();
@@ -491,15 +494,16 @@ export abstract class FieldNodeStructure {
   }
 
   /**
-   * One linear scan that reserves identities for previously tracked items and finds
-   * object references that appear more than once. Duplicate lookup is then O(1).
+   * One linear scan that indexes object rows, reserves identities for previously tracked
+   * items, and finds object references that appear more than once.
    */
   private analyzeArrayItems(value: ReadonlyArray<unknown>): {
+    items: Set<object>;
     reserved: Map<TrackingKey, object>;
     duplicates: Set<object> | null;
   } {
+    const items = new Set<object>();
     const reserved = new Map<TrackingKey, object>();
-    const seen = value.length > 1 ? new Set<object>() : null;
     let duplicates: Set<object> | null = null;
 
     for (let i = 0; i < value.length; i++) {
@@ -508,12 +512,10 @@ export abstract class FieldNodeStructure {
         continue;
       }
 
-      if (seen) {
-        if (seen.has(child)) {
-          (duplicates ??= new Set<object>()).add(child);
-        } else {
-          seen.add(child);
-        }
+      if (items.has(child)) {
+        (duplicates ??= new Set<object>()).add(child);
+      } else {
+        items.add(child);
       }
 
       if (this.trackedArrayItems.has(child)) {
@@ -524,7 +526,7 @@ export abstract class FieldNodeStructure {
       }
     }
 
-    return {reserved, duplicates};
+    return {items, reserved, duplicates};
   }
 
   private wasWrittenFrom(nextItem: unknown, previousItem: unknown): boolean {
@@ -542,12 +544,13 @@ export abstract class FieldNodeStructure {
   private migrateReplacedArrayItemIdentities(
     previous: ReadonlyArray<unknown>,
     next: ReadonlyArray<unknown>,
+    nextItems: Set<object>,
   ): void {
     const limit = Math.min(previous.length, next.length);
     for (let i = 0; i < limit; i++) {
       const previousItem = previous[i];
       const nextItem = next[i];
-      if (!this.shouldMigrateReplacedArrayItemIdentity(previousItem, nextItem)) {
+      if (!this.shouldMigrateReplacedArrayItemIdentity(previousItem, nextItem, nextItems)) {
         continue;
       }
 
@@ -559,11 +562,13 @@ export abstract class FieldNodeStructure {
   }
 
   /**
-   * Copies identity only when `valueForWrite` replaced a non-extensible row at the same index.
+   * Frozen rows cannot carry a copied tracking symbol. If that frozen instance disappears
+   * and the same index now holds a new object, keep the field so immutable updates work.
    */
   private shouldMigrateReplacedArrayItemIdentity(
     previousItem: unknown,
     nextItem: unknown,
+    nextItems: Set<object>,
   ): nextItem is object {
     if (
       !isObject(previousItem) ||
@@ -576,7 +581,7 @@ export abstract class FieldNodeStructure {
       return false;
     }
 
-    return this.wasWrittenFrom(nextItem, previousItem) && !Object.isExtensible(previousItem);
+    return !Object.isExtensible(previousItem) && !nextItems.has(previousItem);
   }
 
   private claimArrayItemIdentity(
@@ -657,8 +662,8 @@ export class ChildFieldNodeStructure extends FieldNodeStructure {
 
   override readonly isOrphaned: Signal<boolean>;
 
-  /** Tracking key assigned at creation. `undefined` means the field is tracked by index. */
-  readonly identityInParent: TrackingKey | undefined;
+  /** Tracking key for this field. `undefined` means the field is tracked by index. */
+  identityInParent: TrackingKey | undefined;
 
   override get fieldManager(): FormFieldManager {
     return this.root.structure.fieldManager;
@@ -689,7 +694,11 @@ export class ChildFieldNodeStructure extends FieldNodeStructure {
     this.root = this.parent.structure.root;
     this.identityInParent = identityInParent;
 
-    const signals = this.createKeyOrOrphanSignals('child', identityInParent, initialKeyInParent);
+    const signals = this.createKeyOrOrphanSignals(
+      'child',
+      () => this.identityInParent,
+      initialKeyInParent,
+    );
 
     this.isOrphaned = signals.isOrphaned;
     this.keyInParent = signals.keyInParent;

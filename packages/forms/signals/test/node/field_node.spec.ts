@@ -905,6 +905,23 @@ describe('FieldNode', () => {
         expect(value()[1].name).toBe('B');
       });
 
+      it('keeps a promoted repeated-row field when that row later moves', () => {
+        const shared = {name: 'A'};
+        const other = {name: 'B'};
+        const value = signal([shared, shared, other]);
+        const f = form(value, {injector: TestBed.inject(Injector)});
+
+        f[1].name().value.set('Edited');
+        const edited = f[1];
+        const otherField = f[2];
+
+        value.update((old) => [old[2], old[0], old[1]]);
+
+        expect(f[0]).toBe(otherField);
+        expect(f[2]).toBe(edited);
+        expect(f[2].name().value()).toBe('Edited');
+      });
+
       it('creates a new field when one repeated row is replaced with a new object', () => {
         const shared = {name: 'A'};
         const value = signal([shared, shared]);
@@ -946,15 +963,30 @@ describe('FieldNode', () => {
         expect(f[0]).not.toBe(before);
       });
 
-      it('creates a new field when a frozen row is replaced with a new object', () => {
+      it('keeps field identity when a frozen row is replaced by an immutable copy', () => {
         const value = signal<{name: string}[]>([Object.freeze({name: 'A'})]);
         const f = form(value, {injector: TestBed.inject(Injector)});
         const before = f[0];
 
-        f[0].name().value();
-        value.set([{name: 'B'}]);
+        f[0].name().markAsTouched();
+        value.update((old) => [{...old[0], name: 'B'}]);
 
-        expect(f[0]).not.toBe(before);
+        expect(f[0]).toBe(before);
+        expect(f[0].name().touched()).toBeTrue();
+        expect(value()[0].name).toBe('B');
+      });
+
+      it('keeps field identity when a store replaces a frozen row with a new frozen object', () => {
+        const value = signal<{name: string}[]>([Object.freeze({name: 'A'})]);
+        const f = form(value, {injector: TestBed.inject(Injector)});
+        const before = f[0];
+
+        f[0].name().markAsTouched();
+        value.set([Object.freeze({name: 'B'})]);
+
+        expect(f[0]).toBe(before);
+        expect(f[0].name().touched()).toBeTrue();
+        expect(f[0].name().value()).toBe('B');
       });
 
       it('uses index as identity for primitive values', () => {

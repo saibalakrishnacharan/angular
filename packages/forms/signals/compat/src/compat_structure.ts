@@ -134,7 +134,7 @@ export class CompatStructure extends FieldNodeStructure {
 
     const signals = this.createKeyOrOrphanSignals(
       options.kind,
-      identityInParent,
+      () => identityInParent,
       initialKeyInParent,
     );
     this.keyInParent = signals.keyInParent;

@@ -320,6 +320,8 @@ console.log(contactForm[0]().value().phone); // '555-0002' (Bob, now at index 0)
 
 This identity tracking prevents bugs when sorting, reordering, or filtering, as long as the referenced item remains in the array. Stored field references remain valid even when array order changes; removing the referenced item itself orphans the held reference.
 
+Frozen, sealed, and other non-extensible objects work as array items. Signal Forms tracks them without mutating the object, so those rows keep field identity across reorders and edits.
+
 For arrays of primitives (the `phoneNumbers` example above), Signal Forms tracks items positionally instead: index 0 always refers to whatever value is currently at position 0.
 
 Identity here is by JavaScript object reference, not by a logical id like a database key. If you replace the array with freshly-deserialized objects (for example, after a server reload), field state doesn't follow the logical item even when each item's `id` is unchanged. The guarantee covers in-memory operations like sorting, reordering, and filtering, not data refresh.
